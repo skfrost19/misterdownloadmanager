@@ -396,8 +396,18 @@ jobs:
       - name: Release checks
         run: node tools/android/verify-release.mjs "$RUNNER_TEMP/release" --unsigned --abis "$ABIS"
 
+      - name: Sign APKs (fork)
+        if: github.repository != 'anefzaoui/misterdownloadmanager'
+        run: |
+          APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n1)"
+          KS="$RUNNER_TEMP/fork-release.jks"
+          keytool -genkeypair -noprompt -keystore "$KS" -alias mdm -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=MDM Fork"
+          for apk in "$RUNNER_TEMP/release"/*.apk; do
+            "$APKSIGNER" sign --ks "$KS" --ks-key-alias mdm --ks-pass pass:android --key-pass pass:android "$apk"
+          done
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: android-release-unsigned
+          name: ${{ github.repository == 'anefzaoui/misterdownloadmanager' && 'android-release-unsigned' || 'android-release-signed' }}
           path: ${{ runner.temp }}/release
           if-no-files-found: error
