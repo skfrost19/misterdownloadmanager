@@ -484,6 +484,11 @@ pub struct Settings {
     /// adapter (its name as the system shows it, or one of its addresses), or none at all; ""
     /// lets the system choose.
     pub net_adapter: String,
+    /// Options → Proxy / Socks → Network adapter (#35 multi-route): multiple adapters selected
+    /// for simultaneous download. When non-empty, overrides `net_adapter` (with `net_adapter`
+    /// kept synced to the first entry for backwards compatibility).
+    #[serde(default)]
+    pub net_adapters: Vec<String>,
     /// "Use FTP in PASV mode": passive data connections (the client connects; works behind
     /// NAT), else active. Named anew when FTP arrived: `ftp_pasv` was saved as false while
     /// the box was greyed.
@@ -815,6 +820,7 @@ impl Default for Settings {
             dns_nextdns_id: String::new(),
             dns_fallback: false,
             net_adapter: String::new(),
+            net_adapters: Vec::new(),
             ftp_passive: true,
             site_logins: Vec::new(),
             allowed_certs: Vec::new(),
@@ -1617,6 +1623,37 @@ pub fn share_route(route: mdm_engine::Route) {
 }
 
 impl Settings {
+    /// The selected network adapters (#35 multi-route), trimmed and non-empty.
+    /// Falls back to `[net_adapter]` when `net_adapters` is empty.
+    pub fn selected_adapters(&self) -> Vec<String> {
+        let list: Vec<String> = self
+            .net_adapters
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            return list;
+        }
+        let single = self.net_adapter.trim();
+        if single.is_empty() {
+            Vec::new()
+        } else {
+            vec![single.to_owned()]
+        }
+    }
+
+    /// Update the selected network adapters, keeping `net_adapter` synced to the primary one.
+    pub fn set_selected_adapters(&mut self, adapters: Vec<String>) {
+        let clean: Vec<String> = adapters
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.net_adapter = clean.first().cloned().unwrap_or_default();
+        self.net_adapters = clean;
+    }
+
     /// Options → Sites Logins → Cookies for video sites, as yt-dlp is given it (None: off, or
     /// a browser yt-dlp doesn't read).
     pub fn video_cookies(&self) -> Option<mdm_tools::proc::BrowserCookies> {
@@ -1661,9 +1698,11 @@ pub fn own_route() -> mdm_engine::Route {
 /// fetched by the time it downloads, and a command downloads at once.
 pub fn cli_net() -> mdm_cli::Net {
     let s = crate::store::settings_only().unwrap_or_default();
-    // The script is fetched through the chosen adapter, as the app fetches it.
+    // The script is fetched through the primary chosen adapter, as the app fetches it.
+    let selected = s.selected_adapters();
+    let primary = selected.first().map(String::as_str).unwrap_or("");
     share_route(mdm_engine::net::route_for(
-        &s.net_adapter,
+        primary,
         &mdm_engine::net::adapters(),
     ));
     if s.proxy_mode == 2 {
@@ -1677,10 +1716,14 @@ pub fn cli_net() -> mdm_cli::Net {
 impl Settings {
     /// [`cli_net`] from these settings, the scripts already fetched.
     pub fn cli_net(&self) -> mdm_cli::Net {
+        let mut selected = self.selected_adapters().into_iter();
+        let adapter = selected.next().unwrap_or_default();
+        let extra_adapters: Vec<String> = selected.collect();
         mdm_cli::Net {
             proxy: self.proxy(),
             dns: self.dns(),
-            adapter: self.net_adapter.trim().to_owned(),
+            adapter,
+            extra_adapters,
             torrent_proxy: match (self.torrent_proxy, self.socks5_proxy()) {
                 (false, _) => mdm_cli::TorrentProxy::Off,
                 (true, Some(p)) => mdm_cli::TorrentProxy::Through(p),

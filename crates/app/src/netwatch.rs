@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mdm_engine::Route;
+use mdm_engine::{MultiRoute, Route};
 
 /// How often the adapters are read (a few milliseconds each time).
 const EVERY: Duration = Duration::from_secs(1);
@@ -20,22 +20,23 @@ pub struct NetWatch {
 
 #[derive(Default)]
 struct Shared {
-    /// The adapter chosen (Settings::net_adapter); "" none.
-    wanted: String,
-    route: Route,
+    /// The adapters chosen (Settings::selected_adapters); empty means system default.
+    wanted: Vec<String>,
+    multi: MultiRoute,
     /// Woken when the route changes.
     ctx: Option<egui::Context>,
     started: bool,
 }
 
 impl NetWatch {
-    /// The route for `wanted` now, the watch started if needed (and told what is wanted). The
-    /// first answer is worked out at once, so nothing starts on a stale route.
-    pub fn route(&self, wanted: &str, ctx: &egui::Context) -> Route {
+    /// All routes for `wanted` now (#35 multi-route), the watch started if needed (and told
+    /// what is wanted). The first answer is worked out at once, so nothing starts on a stale
+    /// route.
+    pub fn multi_route(&self, wanted: &[String], ctx: &egui::Context) -> MultiRoute {
         let mut s = self.shared.lock().unwrap();
         if s.wanted != wanted || !s.started {
-            s.wanted = wanted.to_owned();
-            s.route = compute(wanted);
+            s.wanted = wanted.to_vec();
+            s.multi = compute_multi(wanted);
         }
         if s.ctx.is_none() {
             s.ctx = Some(ctx.clone());
@@ -47,26 +48,34 @@ impl NetWatch {
                 .name("netwatch".into())
                 .spawn(move || watch(shared));
         }
-        s.route.clone()
+        s.multi.clone()
     }
 }
 
-fn compute(wanted: &str) -> Route {
-    if wanted.trim().is_empty() {
-        return Route::Any;
+fn compute_multi(wanted: &[String]) -> MultiRoute {
+    let clean: Vec<String> = wanted
+        .iter()
+        .map(|w| w.trim().to_owned())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if clean.is_empty() {
+        return MultiRoute::default();
     }
+    let all = adapters();
     #[allow(unused_mut)]
-    let mut route = mdm_engine::net::route_for(wanted, &adapters());
+    let mut multi = MultiRoute::from_choices(&clean, &all);
     // The test adapter (debug builds, below) is on loopback, where the lab server is too:
     // connections to this computer are bound to it as well, so the lab sees them come from the
     // adapter's address (#35, the helpers' relay; unbound, nothing would show it).
     #[cfg(debug_assertions)]
-    if let Route::Bound(b) = &mut route
-        && test_adapter().is_some_and(|(name, _)| name == b.name)
-    {
-        std::sync::Arc::make_mut(b).loopback_too = true;
+    for route in &mut multi.routes {
+        if let Route::Bound(b) = route
+            && test_adapter().is_some_and(|(name, _)| name == b.name)
+        {
+            std::sync::Arc::make_mut(b).loopback_too = true;
+        }
     }
-    route
+    multi
 }
 
 /// Debug builds: the test adapter `MDM_TEST_ADAPTER` names (see [`adapters`]), as (name, address).
@@ -114,18 +123,27 @@ fn watch(shared: Arc<Mutex<Shared>>) {
     loop {
         std::thread::sleep(EVERY);
         let wanted = shared.lock().unwrap().wanted.clone();
-        let route = compute(&wanted);
+        let multi = compute_multi(&wanted);
         let mut s = shared.lock().unwrap();
-        if s.wanted == wanted && s.route != route {
-            tracing::info!(
-                "network adapter: {}",
-                match &route {
+        if s.wanted == wanted && s.multi != multi {
+            let desc: Vec<String> = multi
+                .routes
+                .iter()
+                .map(|r| match r {
                     Route::Any => "any".to_owned(),
                     Route::Down { label } => format!("{label} down"),
                     Route::Bound(b) => format!("{} {:?} {:?}", b.label, b.v4, b.v6),
+                })
+                .collect();
+            tracing::info!(
+                "network adapters: {}",
+                if desc.is_empty() {
+                    "any".to_owned()
+                } else {
+                    desc.join(", ")
                 }
             );
-            s.route = route;
+            s.multi = multi;
             if let Some(ctx) = &s.ctx {
                 ctx.request_repaint();
             }

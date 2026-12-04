@@ -2601,7 +2601,8 @@ impl OptionsDialog {
         );
         // The choices: any, then each adapter with its address (the ones with none too: a VPN
         // switched off), the chosen one kept when it's gone.
-        let chosen = self.s.net_adapter.trim().to_owned();
+        let selected = self.s.selected_adapters();
+        let chosen = selected.first().cloned().unwrap_or_default();
         let mut values: Vec<String> = vec![String::new()];
         let mut labels: Vec<String> =
             // i18n: Options → Network adapter: the first choice: no adapter is chosen, the system picks one for each connection
@@ -2641,35 +2642,127 @@ impl OptionsDialog {
             true,
             "opt-adapter",
         ) {
-            self.s.net_adapter = values[i].clone();
+            let picked = values[i].clone();
+            if picked.is_empty() {
+                self.s.set_selected_adapters(Vec::new());
+            } else {
+                let mut next = vec![picked.clone()];
+                for extra in selected.iter().skip(1) {
+                    if !extra.eq_ignore_ascii_case(&picked) {
+                        next.push(extra.clone());
+                    }
+                }
+                self.s.set_selected_adapters(next);
+            }
+        }
+        // Multi-adapter checkboxes (#35 multi-route): when a primary adapter is chosen and other
+        // adapters exist, allow checking additional adapters to combine their bandwidth.
+        let mut status_y = 422.0;
+        let selected = self.s.selected_adapters();
+        if !selected.is_empty() {
+            let others: Vec<&mdm_engine::net::Adapter> = adapters
+                .iter()
+                .filter(|a| !a.name.eq_ignore_ascii_case(&selected[0]))
+                .collect();
+            if !others.is_empty() {
+                status_y = 432.0;
+                text(
+                    &p,
+                    o.x + 27.0,
+                    o.y + 415.0,
+                    crate::i18n::t("Also use:"),
+                    LIGHT_TEXT(),
+                );
+                let mut x = o.x + 92.0;
+                for a in others {
+                    if x > o.x + 360.0 {
+                        break;
+                    }
+                    let mut checked = selected
+                        .iter()
+                        .skip(1)
+                        .any(|s| s.eq_ignore_ascii_case(&a.name));
+                    let was = checked;
+                    winui::checkbox_light(
+                        ui,
+                        egui::pos2(x, o.y + 404.0),
+                        &mut checked,
+                        &a.name,
+                        true,
+                    );
+                    if checked != was {
+                        let mut next = selected.clone();
+                        if checked {
+                            next.push(a.name.clone());
+                        } else {
+                            next.retain(|s| !s.eq_ignore_ascii_case(&a.name));
+                        }
+                        self.s.set_selected_adapters(next);
+                    }
+                    x = winui::checkbox_caption_end(&p, x - o.x, &a.name) + o.x + 12.0;
+                }
+            }
         }
         // What it does now.
-        let (line, ok) = match mdm_engine::net::route_for(&self.s.net_adapter, &adapters) {
-            Route::Any => (
-                // i18n: Options → Network adapter: what "Any" means
-                crate::i18n::t("Each connection takes the system's route.").to_owned(),
-                true,
-            ),
-            Route::Down { label } => (
-                crate::i18n::fmt(
-                    // i18n: Options → Network adapter: the chosen adapter has no address now; nothing is sent until it's back; {adapter} its name
-                    crate::i18n::t(
-                        "{adapter} is not connected: nothing is downloaded until it is back.",
+        let selected = self.s.selected_adapters();
+        let (line, ok) = if selected.len() > 1 {
+            let multi = mdm_engine::MultiRoute::from_choices(&selected, &adapters);
+            let up = multi.up_count();
+            let total = multi.routes.len();
+            if up == 0 {
+                (
+                    crate::i18n::t("None of the chosen adapters are connected: nothing is downloaded until one is back.").to_owned(),
+                    false,
+                )
+            } else if up < total {
+                (
+                    crate::i18n::fmt(
+                        crate::i18n::t("Using {up} of {total} adapters simultaneously ({down} not connected)."),
+                        &[
+                            ("up", &up.to_string()),
+                            ("total", &total.to_string()),
+                            ("down", &(total - up).to_string()),
+                        ],
                     ),
-                    &[("adapter", &label)],
+                    true,
+                )
+            } else {
+                (
+                    crate::i18n::fmt(
+                        crate::i18n::t("Using {count} adapters simultaneously for HTTP/HTTPS downloads."),
+                        &[("count", &up.to_string())],
+                    ),
+                    true,
+                )
+            }
+        } else {
+            match mdm_engine::net::route_for(&self.s.net_adapter, &adapters) {
+                Route::Any => (
+                    // i18n: Options → Network adapter: what "Any" means
+                    crate::i18n::t("Each connection takes the system's route.").to_owned(),
+                    true,
                 ),
-                false,
-            ),
-            Route::Bound(b) => {
-                let ip = b.v4.map(|v| v.to_string()).or(b.v6.map(|v| v.to_string()));
-                let line = crate::i18n::fmt(
-                    // i18n: Options → Network adapter: every connection goes out through the chosen adapter, from this address (none goes another way); {ip} its address
-                    crate::i18n::t("Every connection goes through it, from {ip}."),
-                    &[("ip", &crate::i18n::ltr(&ip.unwrap_or_default()))],
-                );
-                // Downloads, torrents (#143), video pages and galleries (through the helpers'
-                // relay, #35) all go through it on every system: nothing more to say.
-                (line, true)
+                Route::Down { label } => (
+                    crate::i18n::fmt(
+                        // i18n: Options → Network adapter: the chosen adapter has no address now; nothing is sent until it's back; {adapter} its name
+                        crate::i18n::t(
+                            "{adapter} is not connected: nothing is downloaded until it is back.",
+                        ),
+                        &[("adapter", &label)],
+                    ),
+                    false,
+                ),
+                Route::Bound(b) => {
+                    let ip = b.v4.map(|v| v.to_string()).or(b.v6.map(|v| v.to_string()));
+                    let line = crate::i18n::fmt(
+                        // i18n: Options → Network adapter: every connection goes out through the chosen adapter, from this address (none goes another way); {ip} its address
+                        crate::i18n::t("Every connection goes through it, from {ip}."),
+                        &[("ip", &crate::i18n::ltr(&ip.unwrap_or_default()))],
+                    );
+                    // Downloads, torrents (#143), video pages and galleries (through the helpers'
+                    // relay, #35) all go through it on every system: nothing more to say.
+                    (line, true)
+                }
             }
         };
         let color = if ok {
@@ -2682,7 +2775,7 @@ impl OptionsDialog {
             let (rect, cut) = winui::label_into(
                 &p,
                 o.x + 27.0,
-                o.y + 422.0 + 15.0 * row as f32,
+                o.y + status_y + 15.0 * row as f32,
                 part,
                 color,
                 o.x + 400.0,

@@ -39,7 +39,7 @@ pub use download::{
     probe_kept, supported,
 };
 pub use html::{DeclaredVideo, DeclaredVideos};
-pub use net::{NetError, Route};
+pub use net::{MultiRoute, NetError, Route};
 pub use server::Server;
 pub use sites::Refusal;
 pub use tls::{AllowedCert, CertDetails, CertInfo, CertProblem, CertRefusal};

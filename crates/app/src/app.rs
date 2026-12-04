@@ -1880,6 +1880,7 @@ pub struct App {
     debrid: mdm_debrid::Debrid,
     debrid_from: u64,
     route: mdm_engine::Route,
+    extra_routes: Vec<mdm_engine::Route>,
     adapter_paused: Vec<u64>,
     /// Videos and galleries (#708): yt-dlp and gallery-dl take a speed limit only as they start
     /// (`--limit-rate`). The limits each running one was started under (`helper_limits`), the limit
@@ -2561,9 +2562,13 @@ impl App {
         // The chosen network adapter (#35) before the first frame's commands, which run before
         // the clock's `network_adapter_tick`: a torrent session a magnet link started then was
         // held to no adapter.
-        let route = app.netwatch.route(&app.settings.net_adapter, ctx);
+        let multi = app
+            .netwatch
+            .multi_route(&app.settings.selected_adapters(), ctx);
+        let (route, extra_routes) = App::split_multi_route(&multi);
         crate::settings::share_route(route.clone());
         app.route = route;
+        app.extra_routes = extra_routes;
         // The unfinished downloads' resume states: beside the window, which opens with the list
         // as saved (a folder that doesn't answer held its first frame for 21 s).
         let repaint = ctx.clone();
@@ -2822,6 +2827,7 @@ impl App {
             debrid: Default::default(),
             debrid_from: 0,
             route: mdm_engine::Route::Any,
+            extra_routes: Vec::new(),
             adapter_paused: Vec::new(),
             helper_rates: HashMap::new(),
             helper_started: HashMap::new(),
@@ -3795,11 +3801,32 @@ impl App {
         crate::debrid::Route::new(&self.debrid, &self.settings)
     }
 
+    fn split_multi_route(
+        multi: &mdm_engine::MultiRoute,
+    ) -> (mdm_engine::Route, Vec<mdm_engine::Route>) {
+        if multi.routes.is_empty() {
+            return (mdm_engine::Route::Any, Vec::new());
+        }
+        let mut up = multi
+            .routes
+            .iter()
+            .filter(|r| !matches!(r, mdm_engine::Route::Down { .. }))
+            .cloned();
+        match up.next() {
+            Some(primary) => (primary, up.collect()),
+            None => (multi.routes[0].clone(), Vec::new()),
+        }
+    }
+
     fn network_adapter_tick(&mut self, ctx: &egui::Context) {
-        let route = self.netwatch.route(&self.settings.net_adapter, ctx);
+        let multi = self
+            .netwatch
+            .multi_route(&self.settings.selected_adapters(), ctx);
+        let (route, extra_routes) = Self::split_multi_route(&multi);
         crate::settings::share_route(route.clone());
-        if route != self.route {
+        if route != self.route || extra_routes != self.extra_routes {
             let before = std::mem::replace(&mut self.route, route.clone());
+            self.extra_routes = extra_routes;
             self.route_changed(&before);
         }
         if matches!(self.route, mdm_engine::Route::Down { .. }) || self.adapter_paused.is_empty() {
@@ -5022,6 +5049,7 @@ impl App {
             proxy: self.settings.download_proxy(url, context),
             dns: self.settings.dns(),
             route: self.route.clone(),
+            extra_routes: self.extra_routes.clone(),
             // Through a debrid account when one takes this host (#44).
             unlocker: self.debrid_route().unlocker(url, direct),
             global: Some(self.global.clone()),

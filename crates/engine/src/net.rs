@@ -496,6 +496,74 @@ pub fn source_address(dst: IpAddr) -> Option<IpAddr> {
     })
 }
 
+/// Multiple network adapters for simultaneous download over several interfaces (#35 multi-route).
+///
+/// When the user selects more than one adapter in Options → Proxy / Socks → Network adapter,
+/// a download's connections are spread across them: Wi-Fi and Ethernet at once, or two VPNs,
+/// each connection bound to its adapter. The planner's work-stealing gives faster adapters
+/// more segments automatically.
+///
+/// FTP downloads stay on the primary route (the first one that is up): control and data
+/// connections must come from the same address. Torrents use the primary route too (librqbit
+/// accepts one bind address per session).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MultiRoute {
+    /// The routes, one per selected adapter. Empty or a single `Any` means the system chooses.
+    pub routes: Vec<Route>,
+}
+
+impl MultiRoute {
+    /// Build from a list of adapter names (empty strings filtered out). Each name is resolved
+    /// through [`route_for`]; adapters that are down are kept (they retire workers at once
+    /// rather than silently falling back to the system route).
+    pub fn from_choices(choices: &[String], adapters: &[Adapter]) -> Self {
+        let routes: Vec<Route> = choices
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .map(|c| route_for(c, adapters))
+            .collect();
+        MultiRoute { routes }
+    }
+
+    /// The number of usable (not down) routes. Zero means the system chooses.
+    pub fn up_count(&self) -> usize {
+        self.routes.iter().filter(|r| !matches!(r, Route::Down { .. })).count()
+    }
+
+    /// Whether multi-route is active: more than one route that is up.
+    pub fn is_multi(&self) -> bool {
+        self.up_count() > 1
+    }
+
+    /// The primary route (the first one, or `Any` if none are configured).
+    pub fn primary(&self) -> &Route {
+        self.routes.first().unwrap_or(&Route::Any)
+    }
+
+    /// All routes that are up (not `Down`). Falls back to `[Route::Any]` when none.
+    pub fn up_routes(&self) -> Vec<&Route> {
+        let up: Vec<&Route> = self.routes.iter().filter(|r| !matches!(r, Route::Down { .. })).collect();
+        if up.is_empty() {
+            vec![&Route::Any]
+        } else {
+            up
+        }
+    }
+
+    /// The route for worker `id`, round-robin across up routes.
+    pub fn route_for_worker(&self, id: u32) -> &Route {
+        let up = self.up_routes();
+        up[id as usize % up.len()]
+    }
+
+    /// The route index (among up routes) that worker `id` uses.
+    pub fn route_index_for_worker(&self, id: u32) -> usize {
+        let up = self.up_routes();
+        id as usize % up.len()
+    }
+}
+
 /// How long the race and DNS connections may take to connect.
 pub(crate) const CONNECT: Duration = Duration::from_secs(10);
 
