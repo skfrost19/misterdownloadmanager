@@ -535,10 +535,12 @@ jobs:
           # @-mentions (tools/contributors.py thanks; the maintainer, Claude and bots aren't
           # counted). Nobody, or GitHub not answering, leaves it out; it never stops the release.
           $thanks = ""
-          try {
-            $thanks = (python3 tools/contributors.py thanks "${{ github.ref_name }}" | Out-String).Trim()
-          } catch {
-            Write-Warning "The contributors couldn't be listed: $_"
+          if ("${{ github.repository }}" -eq "anefzaoui/misterdownloadmanager") {
+            try {
+              $thanks = (python3 tools/contributors.py thanks "${{ github.ref_name }}" | Out-String).Trim()
+            } catch {
+              Write-Warning "The contributors couldn't be listed: $_"
+            }
           }
           if ($thanks) { $thanks = "`n`n" + $thanks }
           $all = (Get-ChildItem dist -File).FullName
@@ -554,10 +556,8 @@ jobs:
           }
           # The website links to the latest published release: rebuild it now that the files are
           # there (a release made with this token starts no workflow by itself).
-          gh workflow run pages.yml --ref main
-          if ($LASTEXITCODE -ne 0) {
-            Write-Warning "pages.yml workflow dispatch skipped (disabled on fork?)"
-            $global:LASTEXITCODE = 0
+          if ("${{ github.repository }}" -eq "anefzaoui/misterdownloadmanager") {
+            gh workflow run pages.yml --ref main
           }
 
   docker:
