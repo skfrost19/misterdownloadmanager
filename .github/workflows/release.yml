@@ -555,6 +555,10 @@ jobs:
           # The website links to the latest published release: rebuild it now that the files are
           # there (a release made with this token starts no workflow by itself).
           gh workflow run pages.yml --ref main
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "pages.yml workflow dispatch skipped (disabled on fork?)"
+            $global:LASTEXITCODE = 0
+          }
 
   docker:
     # A published Docker image for servers and NAS systems (docs/server.md, Dockerfile).
