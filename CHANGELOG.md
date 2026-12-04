@@ -3,6 +3,12 @@
 Each release's notes on GitHub come from its section here (`## [X.Y.Z]`, see
 `.github/workflows/release.yml`).
 
+## [0.6.0]
+
+### Added
+
+- **Simultaneous multi-adapter HTTP/HTTPS downloads**: select a primary adapter and check additional adapters under **Options → Proxy / Socks → Network adapter → Also use:** (or pass multiple `--adapter` flags in `misterdownloadmanager-cli`) to combine bandwidth across multiple network interfaces (e.g. Ethernet + Wi-Fi) with per-route speed tracking and slow-connection shedding.
+
 ## [Unreleased]
 
 These changes come in version 0.6.0.

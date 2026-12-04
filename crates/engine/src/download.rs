@@ -175,6 +175,10 @@ pub struct Options {
     /// Options → Proxy / Socks → Network adapter (#35): the adapter every connection goes
     /// through, or none at all.
     pub route: crate::net::Route,
+    /// Additional network adapters for simultaneous multi-route HTTP/HTTPS downloads (#35 multi-route).
+    /// When non-empty, connections are distributed round-robin across `route` (primary) and
+    /// `extra_routes`. FTP and torrent downloads stay on the primary `route`.
+    pub extra_routes: Vec<crate::net::Route>,
     /// A service account that unlocks this download's link first (#44, `crate::unlock`): asked
     /// before the first request and when the direct link dies. Not in the resume state (like
     /// the headers): whoever resumes gives it again.
@@ -339,6 +343,7 @@ impl Default for Options {
             family: Vec::new(),
             dns: Default::default(),
             route: Default::default(),
+            extra_routes: Vec::new(),
             unlocker: None,
             proxy: Proxy::None,
             global: None,
@@ -1915,6 +1920,7 @@ impl Download {
             sequential: Default::default(),
             keep: CancellationToken::new(),
             kept: Default::default(),
+            route_stats: std::sync::OnceLock::new(),
         });
         let task = tokio::spawn(f(shared.clone(), cancel.clone()));
         Download {
@@ -2075,6 +2081,17 @@ struct Shared {
     keep: CancellationToken,
     /// It did: what arrived is the file, short of whatever a checksum was for.
     kept: std::sync::atomic::AtomicBool,
+    /// Per-route shedding stats for multi-adapter downloads (#35 multi-route). Index 0 is the
+    /// primary route, indices 1..N are the extra routes. When unset, the download-wide
+    /// `best_speed` and `link` are used (single-route mode). Each entry is
+    /// (best_speed_for_route, received_for_route, link_meter_for_route).
+    route_stats: std::sync::OnceLock<
+        Vec<(
+            std::sync::atomic::AtomicU64,
+            std::sync::atomic::AtomicU64,
+            Mutex<LinkMeter>,
+        )>,
+    >,
 }
 
 impl Shared {
@@ -2195,6 +2212,9 @@ struct Refreshes {
 struct Ctx {
     /// The download's client: every connection's requests go through its pool.
     client: Client,
+    /// Additional clients (and browser-like sessions) for multi-adapter downloads (#35 multi-route).
+    /// Empty for single-route and FTP downloads.
+    extra_clients: Vec<(Client, Option<Arc<crate::browserlike::Browser>>)>,
     /// The file's version; each range request's `If-Range` is chosen from them.
     validators: Mutex<Validators>,
     /// Where ranges come from now (after redirects); switched when it expires.
@@ -2362,6 +2382,32 @@ impl Ctx {
         self.target.lock().unwrap().clone()
     }
 
+    /// The client and browser-like connection for worker `id` (#35 multi-route).
+    /// Worker 0 always uses the primary client. Workers 1..N round-robin across the primary
+    /// and extra clients. When no extra clients exist, every worker uses the primary.
+    fn client_for(&self, id: WorkerId) -> (&Client, &Option<Arc<crate::browserlike::Browser>>) {
+        if self.extra_clients.is_empty() {
+            return (&self.client, &self.browser);
+        }
+        let pool_size = 1 + self.extra_clients.len();
+        let idx = id as usize % pool_size;
+        if idx == 0 {
+            (&self.client, &self.browser)
+        } else {
+            let (ref c, ref b) = self.extra_clients[idx - 1];
+            (c, b)
+        }
+    }
+
+    /// The route index (into the multi-route pool) for worker `id`.
+    fn route_index_for(&self, id: WorkerId) -> usize {
+        if self.extra_clients.is_empty() {
+            0
+        } else {
+            id as usize % (1 + self.extra_clients.len())
+        }
+    }
+
     /// After `generation`'s address answered as a dead link: ask the original address for
     /// today's target (once for all connections, at most every `REFRESH_EVERY`) and switch to
     /// it if it is the same file. True when there is a newer target to retry with.
@@ -2487,6 +2533,51 @@ fn client(
     seen: &Arc<crate::server::ServerSeen>,
 ) -> Result<Client, Error> {
     client_with(opts, url, as_get, seen, true)
+}
+
+/// Build HTTP clients (and browser-like sessions if needed) for each usable route in
+/// `opts.extra_routes`, and initialize `shared.route_stats` when at least one extra route is
+/// active (#35 multi-route).
+fn build_extra_clients(
+    opts: &Options,
+    url: &Url,
+    as_get: &AsGet,
+    seen: &Arc<crate::server::ServerSeen>,
+    has_browser: bool,
+    headers: &HeaderMap,
+    shared: &Shared,
+) -> Vec<(Client, Option<Arc<crate::browserlike::Browser>>)> {
+    if opts.extra_routes.is_empty() {
+        return Vec::new();
+    }
+    let extra: Vec<(Client, Option<Arc<crate::browserlike::Browser>>)> = opts
+        .extra_routes
+        .iter()
+        .filter(|r| !matches!(r, crate::net::Route::Down { .. }))
+        .filter_map(|r| {
+            let mut extra_opts = opts.clone();
+            extra_opts.route = r.clone();
+            extra_opts.extra_routes = Vec::new();
+            let c = client(&extra_opts, url, as_get, seen).ok()?;
+            let b = if has_browser {
+                crate::browserlike::Browser::new(&extra_opts, url, headers)
+                    .ok()
+                    .map(Arc::new)
+            } else {
+                None
+            };
+            Some((c, b))
+        })
+        .collect();
+    if !extra.is_empty() {
+        let stats = (0..=extra.len()).map(|_| Default::default()).collect();
+        let _ = shared.route_stats.set(stats);
+        shared.event(format!(
+            "Multi-route: using {} network adapters",
+            1 + extra.len()
+        ));
+    }
+    extra
 }
 
 /// [`client`], following redirects (`follow`) or none at all ([`hop_client`]).
@@ -3161,8 +3252,18 @@ async fn run_fresh(
         saved.asked_as_own = asked_own;
         saved.browser_like = browser.is_some();
         saved.ipv4 = final_url.host_str().and_then(|h| opts.family_of(h));
+        let extra_clients = build_extra_clients(
+            &opts,
+            &final_url,
+            &as_get,
+            &shared.seen.get_or_init(Default::default).clone(),
+            browser.is_some(),
+            &headers,
+            shared,
+        );
         let ctx = Arc::new(Ctx {
             client: client0.clone(),
+            extra_clients,
             validators: Mutex::new(validators),
             target: Mutex::new(Target {
                 url: final_url.clone(),
@@ -3411,6 +3512,7 @@ async fn run_fresh_ftp(
         let ctx = Arc::new(Ctx {
             // FTP's connections are its own (`ftp`): this client's are none of the server's.
             client: client(&opts, &req.url, &AsGet::default(), &Default::default())?,
+            extra_clients: Vec::new(),
             validators: Mutex::new(validators),
             target: Mutex::new(Target {
                 url,
@@ -3643,8 +3745,22 @@ async fn run_resume(
         saved.content_type.as_deref(),
         &dest.file_name().unwrap_or_default().to_string_lossy(),
     );
+    let extra_clients = if ftp.is_none() {
+        build_extra_clients(
+            &opts,
+            &url,
+            &as_get,
+            &seen,
+            browser.is_some(),
+            &headers,
+            &shared,
+        )
+    } else {
+        Vec::new()
+    };
     let ctx = Arc::new(Ctx {
         client,
+        extra_clients,
         validators: Mutex::new({
             let mut v = saved.validators.clone();
             if opts.ignore_mtime {
@@ -5578,6 +5694,18 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
                 // A dead or forbidden link is not retried. While other connections work it
                 // means this extra one is refused (a per-client connection limit): retire it.
                 if e.link_dead() {
+                    // In multi-route mode, an extra route's worker getting 403/410 while other
+                    // routes are working likely means an IP-locked token: retire this worker
+                    // without disrupting the primary route (#35 multi-route).
+                    if !ctx.extra_clients.is_empty() && ctx.route_index_for(id) > 0 && others {
+                        ctx.shared.event(format!(
+                            "Connection {}: retired on secondary adapter ({e})",
+                            id + 1
+                        ));
+                        ctx.shared
+                            .conn(id, |c| c.status = ConnStatus::Failed(e.clone()));
+                        return Ok(());
+                    }
                     // A redirected address that expired (signed CDN links): go where the
                     // original address leads now, if that is still this file.
                     if !matches!(e, Error::LinkExpired)
@@ -5669,7 +5797,7 @@ async fn receive_all(
                     to = to.min(from - overlap + cap);
                 }
                 let asked = std::time::Instant::now();
-                let b = request(ctx, target, from - overlap, to).await?;
+                let b = request(ctx, id, target, from - overlap, to).await?;
                 ctx.answered_in(asked.elapsed());
                 b
             }
@@ -5700,7 +5828,13 @@ enum Received {
 
 /// `GET` bytes `[from, to)`; checks the server returned exactly that range of the same file.
 /// FTP: `REST from` and `RETR`.
-async fn request(ctx: &Ctx, target: &Target, from: u64, to: u64) -> Result<Body, Error> {
+async fn request(
+    ctx: &Ctx,
+    id: WorkerId,
+    target: &Target,
+    from: u64,
+    to: u64,
+) -> Result<Body, Error> {
     if let Some(site) = &ctx.ftp {
         return match cancellable(&ctx.cancel, site.open_at(from, Some(ctx.size))).await {
             Ok(t) => {
@@ -5727,7 +5861,8 @@ async fn request(ctx: &Ctx, target: &Target, from: u64, to: u64) -> Result<Body,
         .if_range(target.url.host_str())
         .and_then(|v| HeaderValue::from_str(v).ok());
     let range = format!("bytes={from}-{}", to - 1);
-    let (head, body) = match &ctx.browser {
+    let (client, browser) = ctx.client_for(id);
+    let (head, body) = match browser {
         // The browser-like connection's own (#668): its redirects followed as `get` does.
         Some(b) => {
             let mut headers = target.headers.clone();
@@ -5742,7 +5877,7 @@ async fn request(ctx: &Ctx, target: &Target, from: u64, to: u64) -> Result<Body,
         }
         None => {
             let mut req = build(
-                &ctx.client,
+                client,
                 target.url.clone(),
                 target.post.as_ref(),
                 &target.headers,
@@ -5765,7 +5900,7 @@ async fn request(ctx: &Ctx, target: &Target, from: u64, to: u64) -> Result<Body,
     // #668: the browser-like connection got the file, but the first part asked of it is refused
     // (403, the bot check's among them, or 412) or comes whole (its Range ignored, below): the
     // download goes on with the connection it has, as a browser downloads, the others unopened.
-    if ctx.browser.is_some()
+    if browser.is_some()
         && ctx.ranges.load(Ordering::SeqCst) == RANGES_UNKNOWN
         && matches!(head.status.as_u16(), 403 | 412)
     {
@@ -6931,10 +7066,15 @@ async fn receive(
                 out.push(&chunk[..n as usize]);
                 pace.received += n;
                 ctx.shared.received.fetch_add(n, Ordering::Relaxed);
+                if let Some(stats) = ctx.shared.route_stats.get()
+                    && let Some(entry) = stats.get(ctx.route_index_for(id))
+                {
+                    entry.1.fetch_add(n, Ordering::Relaxed);
+                }
                 if checked.elapsed() >= Duration::from_millis(500) {
                     checked = std::time::Instant::now();
                     ctx.shared.conn(id, |c| c.speed = pace.speed());
-                    note_best(ctx, &pace);
+                    note_best(ctx, id, &pace);
                     if should_shed(ctx, id, &pace, out.next()) {
                         out.finish(&mut pace).await?;
                         return Err(Error::SlowConnection);
@@ -6958,7 +7098,7 @@ async fn receive(
         };
         match complete {
             Some(end) => {
-                note_best(ctx, &pace);
+                note_best(ctx, id, &pace);
                 // A segment another connection shortened leaves an HTTP body far from its end
                 // (dropped); an FTP session is kept either way.
                 if err.is_none() && (out.pos >= to || matches!(body, Body::Ftp(_))) {
@@ -7311,11 +7451,22 @@ fn rate(bytes: u64, d: Duration) -> u64 {
 
 /// Remember the speed of a response that ran long enough (`BEST_AFTER`, 256 KiB) to say what
 /// this server can do over one connection, and what the connections bring together.
-fn note_best(ctx: &Ctx, pace: &Pace) {
-    if let Some(speed) = yardstick(pace.received, pace.started.elapsed()) {
+fn note_best(ctx: &Ctx, id: WorkerId, pace: &Pace) {
+    let yard = yardstick(pace.received, pace.started.elapsed());
+    if let Some(speed) = yard {
         ctx.shared.best_speed.fetch_max(speed, Ordering::Relaxed);
     }
     note_link(&ctx.shared);
+    if let Some(stats) = ctx.shared.route_stats.get()
+        && let Some((best, recv, link)) = stats.get(ctx.route_index_for(id))
+    {
+        if let Some(speed) = yard {
+            best.fetch_max(speed, Ordering::Relaxed);
+        }
+        let total = recv.load(Ordering::Relaxed);
+        let held = *ctx.shared.disk_held.lock().unwrap();
+        note_link_into(total, held, &mut link.lock().unwrap());
+    }
 }
 
 /// Whether slow and stalled connections are acted on (`Options::shed_slow`; `should_shed`, a
@@ -7342,10 +7493,13 @@ struct LinkMeter {
 /// what the system kept for the connections meanwhile came in a burst once the disk let them
 /// read again, faster than the link (#782).
 fn note_link(shared: &Shared) {
-    let now = std::time::Instant::now();
     let total = shared.received.load(Ordering::Relaxed);
     let held = *shared.disk_held.lock().unwrap();
-    let mut m = shared.link.lock().unwrap();
+    note_link_into(total, held, &mut shared.link.lock().unwrap());
+}
+
+fn note_link_into(total: u64, held: Option<std::time::Instant>, m: &mut LinkMeter) {
+    let now = std::time::Instant::now();
     let Some((since, then)) = m.since else {
         m.since = Some((now, total));
         return;
@@ -7412,11 +7566,21 @@ fn should_shed(ctx: &Ctx, id: WorkerId, pace: &Pace, at: u64) -> bool {
         return false;
     }
     let held = ctx.shared.disk_held.lock().unwrap().map(|t| t.elapsed());
-    let one = ctx.shared.best_speed.load(Ordering::Relaxed);
-    let link = ctx.shared.link.lock().unwrap().best;
-    let (left, receiving) = ctx
+    let (left, total_receiving) = ctx
         .shared
         .with_planner(|p| (p.room(id, at).unwrap_or(0), p.receiving_workers()));
+    let (one, link, receiving) = if let Some(stats) = ctx.shared.route_stats.get()
+        && let Some((best, _, link_m)) = stats.get(ctx.route_index_for(id))
+    {
+        let one = best.load(Ordering::Relaxed);
+        let link = link_m.lock().unwrap().best;
+        let per_route = total_receiving.div_ceil(stats.len().max(1));
+        (one, link, per_route)
+    } else {
+        let one = ctx.shared.best_speed.load(Ordering::Relaxed);
+        let link = ctx.shared.link.lock().unwrap().best;
+        (one, link, total_receiving)
+    };
     too_slow(
         pace.net_speed(),
         pace.on_net(),

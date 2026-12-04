@@ -74,12 +74,13 @@ enum Cmd {
         /// "https://dns.example/dns-query". No falling back to the system's DNS.
         #[arg(long, value_parser = parse_dns)]
         dns: Option<mdm_engine::DnsChoice>,
-        /// The network adapter every connection goes through (#35), instead of the app's Options
-        /// → Proxy / Socks → Network adapter: its name ("Ethernet", "wg0") or one of its
-        /// addresses ("any": none). When it isn't there or has no address, nothing is sent and
-        /// the download fails.
-        #[arg(long)]
-        adapter: Option<String>,
+        /// The network adapter(s) every connection goes through (#35), instead of the app's
+        /// Options → Proxy / Socks → Network adapter: its name ("Ethernet", "wg0") or one of its
+        /// addresses ("any": none). Repeat `--adapter` or separate with commas to combine
+        /// multiple adapters simultaneously. When it isn't there or has no address, nothing is
+        /// sent and the download fails.
+        #[arg(long, value_delimiter = ',')]
+        adapter: Vec<String>,
         /// The proxy for this run, instead of the app's Options → Proxy / Socks: "none", "system"
         /// (the HTTPS_PROXY / HTTP_PROXY / ALL_PROXY variables, else the system's settings), or
         /// an address: http://host:port, https://, socks5://, socks5h:// (the proxy looks the
@@ -503,11 +504,12 @@ enum Cmd {
         /// "https://dns.example/dns-query". No falling back to the system's DNS.
         #[arg(long, value_parser = parse_dns)]
         dns: Option<mdm_engine::DnsChoice>,
-        /// The network adapter every connection goes through (#35): its name ("Ethernet",
-        /// "wg0") or one of its addresses. When it isn't there or has no address, nothing is
+        /// The network adapter(s) every connection goes through (#35): its name ("Ethernet",
+        /// "wg0") or one of its addresses. Repeat `--adapter` or separate with commas to combine
+        /// multiple adapters simultaneously. When it isn't there or has no address, nothing is
         /// sent and the download fails.
-        #[arg(long)]
-        adapter: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        adapter: Vec<String>,
         /// Continue from the address itself, never through a debrid account (see `get`).
         #[arg(long)]
         direct: bool,
@@ -969,6 +971,8 @@ pub struct Net {
     pub dns: mdm_engine::DnsChoice,
     /// The network adapter by name ("" any), looked for when the command starts.
     pub adapter: String,
+    /// Additional network adapters for simultaneous multi-route downloads (#35 multi-route).
+    pub extra_adapters: Vec<String>,
     pub torrent_proxy: TorrentProxy,
     /// Torrent settings' network switches (#40): the DHT turned off there is off here too.
     pub torrent_net: TorrentNet,
@@ -1041,6 +1045,7 @@ struct Conn {
     proxy: Proxy,
     dns: mdm_engine::DnsChoice,
     route: mdm_engine::Route,
+    extra_routes: Vec<mdm_engine::Route>,
     torrent_proxy: TorrentProxy,
     torrent_net: TorrentNet,
     public_trackers: Option<PublicTrackers>,
@@ -1058,38 +1063,75 @@ fn conn() -> Conn {
 impl Conn {
     /// `net` with `cmd`'s own choices.
     fn of(cmd: &Cmd, net: &Net) -> Conn {
-        let (proxy, dns, adapter) = match cmd {
-            Cmd::Get {
-                proxy,
-                dns,
-                adapter,
-                ..
-            }
-            | Cmd::Resume {
-                proxy,
-                dns,
-                adapter,
-                ..
-            } => (proxy, dns.as_ref(), adapter.as_deref()),
-            Cmd::GalleryGet { proxy, adapter, .. } | Cmd::VideoGet { proxy, adapter, .. } => {
-                (proxy, None, adapter.as_deref())
-            }
-            Cmd::VideoInfo { proxy, .. }
-            | Cmd::PlaylistInfo { proxy, .. }
-            | Cmd::PlaylistGet { proxy, .. }
-            | Cmd::InstallYtdlp { proxy }
-            | Cmd::InstallFfmpeg { proxy }
-            | Cmd::InstallGalleryDl { proxy }
-            | Cmd::InstallJsRuntime { proxy }
-            | Cmd::UpdateHelpers { proxy } => (proxy, None, None),
-            _ => (&None, None, None),
-        };
-        let adapter = adapter.unwrap_or(net.adapter.as_str()).trim();
-        // Worked out once, as the app does each second (a missing adapter: Down).
-        let route = if adapter.is_empty() || adapter.eq_ignore_ascii_case("any") {
-            mdm_engine::Route::Any
+        let (proxy, dns, adapters): (&Option<Proxy>, Option<&mdm_engine::DnsChoice>, Vec<String>) =
+            match cmd {
+                Cmd::Get {
+                    proxy,
+                    dns,
+                    adapter,
+                    ..
+                }
+                | Cmd::Resume {
+                    proxy,
+                    dns,
+                    adapter,
+                    ..
+                } => (proxy, dns.as_ref(), adapter.clone()),
+                Cmd::GalleryGet { proxy, adapter, .. } | Cmd::VideoGet { proxy, adapter, .. } => {
+                    (proxy, None, adapter.iter().cloned().collect())
+                }
+                Cmd::VideoInfo { proxy, .. }
+                | Cmd::PlaylistInfo { proxy, .. }
+                | Cmd::PlaylistGet { proxy, .. }
+                | Cmd::InstallYtdlp { proxy }
+                | Cmd::InstallFfmpeg { proxy }
+                | Cmd::InstallGalleryDl { proxy }
+                | Cmd::InstallJsRuntime { proxy }
+                | Cmd::UpdateHelpers { proxy } => (proxy, None, Vec::new()),
+                _ => (&None, None, Vec::new()),
+            };
+        let choices: Vec<String> = if !adapters.is_empty() {
+            adapters
+                .into_iter()
+                .map(|a| a.trim().to_owned())
+                .filter(|a| !a.is_empty())
+                .collect()
         } else {
-            mdm_engine::net::route_for(adapter, &mdm_engine::net::adapters())
+            let mut list = Vec::new();
+            if !net.adapter.trim().is_empty() {
+                list.push(net.adapter.trim().to_owned());
+            }
+            for a in &net.extra_adapters {
+                if !a.trim().is_empty() {
+                    list.push(a.trim().to_owned());
+                }
+            }
+            list
+        };
+        // Worked out once, as the app does each second (a missing adapter: Down).
+        let (route, extra_routes) = if choices.is_empty()
+            || (choices.len() == 1 && choices[0].eq_ignore_ascii_case("any"))
+        {
+            (mdm_engine::Route::Any, Vec::new())
+        } else {
+            let multi =
+                mdm_engine::MultiRoute::from_choices(&choices, &mdm_engine::net::adapters());
+            let mut up = multi
+                .routes
+                .iter()
+                .filter(|r| !matches!(r, mdm_engine::Route::Down { .. }))
+                .cloned();
+            match up.next() {
+                Some(primary) => (primary, up.collect()),
+                None => (
+                    multi
+                        .routes
+                        .into_iter()
+                        .next()
+                        .unwrap_or(mdm_engine::Route::Any),
+                    Vec::new(),
+                ),
+            }
         };
         // The command's own --proxy is for everything it does: the rules' proxies step aside
         // (#1960), as a download's own proxy comes before them in the app.
@@ -1105,6 +1147,7 @@ impl Conn {
             proxy: proxy.clone().unwrap_or_else(|| net.proxy.clone()),
             dns: dns.cloned().unwrap_or_else(|| net.dns.clone()),
             route,
+            extra_routes,
             torrent_proxy: net.torrent_proxy.clone(),
             torrent_net: net.torrent_net.clone(),
             public_trackers: net.public_trackers.clone(),
@@ -1142,6 +1185,7 @@ fn net_opts() -> Options {
         proxy: c.proxy,
         dns: c.dns,
         route: c.route,
+        extra_routes: c.extra_routes,
         ..Options::default()
     }
 }
@@ -3174,6 +3218,7 @@ mod tests {
             proxy: Proxy::System,
             dns: parse_dns("quad9-tls").unwrap(),
             adapter: String::new(),
+            extra_adapters: Vec::new(),
             torrent_proxy: TorrentProxy::Through("socks5://127.0.0.1:1080".into()),
             torrent_net: TorrentNet::default(),
             public_trackers: None,
@@ -3841,10 +3886,10 @@ mod tests {
             Cmd::Resume {
                 checksum: Some(checksum),
                 dns: Some(dns),
-                adapter: Some(adapter),
+                adapter,
                 ..
             } => {
-                assert_eq!(adapter, "Ethernet");
+                assert_eq!(adapter, vec!["Ethernet"]);
                 assert_eq!(dns, expected_dns);
                 assert_eq!(checksum, expected_checksum);
             }
